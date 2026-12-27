@@ -1,0 +1,1283 @@
+#!/usr/bin/env python3
+# クロワコネクト サーバー v1.1.0
+# Linux PC と Android アプリ「クロワコネクト」を LAN でつなぐ。
+# Python3 標準ライブラリのみで動く。
+import hashlib
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+VERSION = "1.1.0"
+PORT = int(os.environ.get("KUROWA_CONNECT_PORT", "8941"))
+HOME = os.path.expanduser("~")
+CONFIG_DIR = os.path.join(HOME, ".config", "kurowa-connect")
+TOKENS_FILE = os.path.join(CONFIG_DIR, "tokens.json")
+PAIRING_FILE = os.path.join(CONFIG_DIR, "pairing.json")
+PID_FILE = os.path.join(CONFIG_DIR, "server.pid")
+CLIPBOARD_FILE = os.path.join(CONFIG_DIR, "clipboard.txt")
+RECEIVE_DIR = os.path.join(HOME, "クロワコネクト受信")
+SHARE_DIR = os.path.join(HOME, "クロワコネクト共有")
+CODE_TTL = 600  # ペアリングコードの有効時間（秒）
+MAX_JSON_BODY = 1024 * 1024
+_lock = threading.Lock()
+_pair_failures = {}  # ip -> [timestamps]
+
+
+def ensure_dirs():
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    try:
+        os.chmod(CONFIG_DIR, 0o700)
+    except OSError:
+        pass
+    os.makedirs(RECEIVE_DIR, exist_ok=True)
+    os.makedirs(SHARE_DIR, exist_ok=True)
+
+
+def write_private_json(path, data):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def new_pairing_code():
+    code = "%06d" % secrets.randbelow(1000000)
+    write_private_json(PAIRING_FILE, {"code": code, "expires": time.time() + CODE_TTL})
+    return code
+
+
+def current_pairing_code():
+    data = read_json(PAIRING_FILE, {})
+    if data.get("code") and data.get("expires", 0) > time.time():
+        return data["code"]
+    return None
+
+
+def server_running():
+    try:
+        with open(PID_FILE, encoding="utf-8") as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def load_tokens():
+    return read_json(TOKENS_FILE, {})
+
+
+def issue_token(device_name):
+    token = secrets.token_urlsafe(32)
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    with _lock:
+        tokens = load_tokens()
+        tokens[digest] = {"device": device_name or "Android", "created": int(time.time())}
+        write_private_json(TOKENS_FILE, tokens)
+    return token
+
+
+def token_valid(token):
+    if not token:
+        return False
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    return digest in load_tokens()
+
+
+def cpu_percent():
+    def read_stat():
+        with open("/proc/stat", encoding="utf-8") as f:
+            parts = f.readline().split()[1:]
+        vals = [int(x) for x in parts]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        return sum(vals), idle
+    try:
+        total1, idle1 = read_stat()
+        time.sleep(0.2)
+        total2, idle2 = read_stat()
+        dt = total2 - total1
+        if dt <= 0:
+            return 0.0
+        return round(100.0 * (1.0 - (idle2 - idle1) / dt), 1)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def memory_info():
+    info = {}
+    try:
+        with open("/proc/meminfo", encoding="utf-8") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    info[key] = int(rest.split()[0]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    total = info.get("MemTotal")
+    avail = info.get("MemAvailable")
+    used = (total - avail) if (total is not None and avail is not None) else None
+    return {"total": total, "available": avail, "used": used}
+
+
+def battery_info():
+    base = "/sys/class/power_supply"
+    try:
+        for name in sorted(os.listdir(base)):
+            if not name.startswith("BAT"):
+                continue
+            cap_path = os.path.join(base, name, "capacity")
+            status_path = os.path.join(base, name, "status")
+            try:
+                with open(cap_path, encoding="utf-8") as f:
+                    capacity = int(f.read().strip())
+            except (OSError, ValueError):
+                continue
+            status = None
+            try:
+                with open(status_path, encoding="utf-8") as f:
+                    status = f.read().strip()
+            except OSError:
+                pass
+            return {"capacity": capacity, "status": status}
+    except OSError:
+        pass
+    return None
+
+
+def status_info():
+    disk = shutil.disk_usage(HOME)
+    uptime = None
+    try:
+        with open("/proc/uptime", encoding="utf-8") as f:
+            uptime = int(float(f.read().split()[0]))
+    except (OSError, ValueError, IndexError):
+        pass
+    os_name = platform.system()
+    try:
+        with open("/etc/os-release", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("PRETTY_NAME="):
+                    os_name = line.split("=", 1)[1].strip().strip('"')
+                    break
+    except OSError:
+        pass
+    return {
+        "app": "kurowa-connect",
+        "version": VERSION,
+        "hostname": socket.gethostname(),
+        "os": os_name,
+        "kernel": platform.release(),
+        "cpu_percent": cpu_percent(),
+        "memory": memory_info(),
+        "disk": {"total": disk.total, "free": disk.free, "used": disk.used},
+        "uptime_seconds": uptime,
+        "battery": battery_info(),
+        "receive_dir": RECEIVE_DIR,
+        "share_dir": SHARE_DIR,
+    }
+
+
+def sanitize_filename(name):
+    name = urllib.parse.unquote(name or "")
+    name = name.replace("\\", "/").split("/")[-1]
+    name = "".join(c for c in name if ord(c) >= 32 and c not in '<>:"|?*')
+    name = name.strip().strip(".")
+    if not name:
+        name = "file"
+    if len(name) > 200:
+        root, ext = os.path.splitext(name)
+        name = root[:200 - len(ext)] + ext
+    return name
+
+
+def unique_path(directory, filename):
+    path = os.path.join(directory, filename)
+    if not os.path.exists(path):
+        return path
+    root, ext = os.path.splitext(filename)
+    for i in range(1, 10000):
+        cand = os.path.join(directory, "%s (%d)%s" % (root, i, ext))
+        if not os.path.exists(cand):
+            return cand
+    return os.path.join(directory, "%s-%d%s" % (root, int(time.time()), ext))
+
+
+def run_quiet(cmd, input_text=None, timeout=5):
+    try:
+        result = subprocess.run(cmd, input=input_text, capture_output=True,
+                                text=True, timeout=timeout)
+        return result
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def clipboard_set(text):
+    candidates = []
+    if os.environ.get("WAYLAND_DISPLAY"):
+        candidates.append(["wl-copy"])
+    candidates += [["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]]
+    for cmd in candidates:
+        if shutil.which(cmd[0]):
+            result = run_quiet(cmd, input_text=text)
+            if result is not None and result.returncode == 0:
+                return True, cmd[0]
+    with open(CLIPBOARD_FILE, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(CLIPBOARD_FILE, 0o600)
+    return False, None
+
+
+def clipboard_get():
+    candidates = []
+    if os.environ.get("WAYLAND_DISPLAY"):
+        candidates.append(["wl-paste", "--no-newline"])
+    candidates += [["xclip", "-selection", "clipboard", "-o"], ["xsel", "--clipboard", "--output"]]
+    for cmd in candidates:
+        if shutil.which(cmd[0]):
+            result = run_quiet(cmd)
+            if result is not None and result.returncode == 0:
+                return result.stdout, cmd[0]
+    try:
+        with open(CLIPBOARD_FILE, encoding="utf-8") as f:
+            return f.read(), "file"
+    except OSError:
+        return "", None
+
+
+def gui_env():
+    """systemd user service からでも GUI ツールが使えるよう環境を補う。"""
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+    env.setdefault("DBUS_SESSION_BUS_ADDRESS",
+                   "unix:path=/run/user/%d/bus" % os.getuid())
+    env.setdefault("DISPLAY", ":0")
+    env.setdefault("WAYLAND_DISPLAY", "wayland-0")
+    return env
+
+
+def run_gui(cmd, timeout=5):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True,
+                              timeout=timeout, env=gui_env())
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def unavailable(tool):
+    return {"ok": False, "unavailable": True,
+            "error": "%s がこのPCに無いので使えません。" % tool}
+
+
+# ---------- メディア / 音量 ----------
+def media_action(action):
+    actions = {"play-pause": "play-pause", "next": "next", "previous": "previous"}
+    if action not in actions:
+        return {"ok": False, "error": "action は play-pause / next / previous のどれかです。"}, 400
+    if not shutil.which("playerctl"):
+        return unavailable("playerctl"), 501
+    result = run_gui(["playerctl", actions[action]])
+    if result is None or result.returncode != 0:
+        return {"ok": False, "unavailable": True,
+                "error": "再生中のプレイヤーが見つかりませんでした。"}, 501
+    info = {"ok": True, "message": "メディア操作を送りました。"}
+    meta = run_gui(["playerctl", "metadata", "--format",
+                    "{{status}}\t{{title}}\t{{artist}}"])
+    if meta is not None and meta.returncode == 0:
+        parts = meta.stdout.strip().split("\t")
+        if len(parts) == 3:
+            info["status"], info["title"], info["artist"] = parts
+    return info, 200
+
+
+def volume_get():
+    if shutil.which("wpctl"):
+        result = run_gui(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"])
+        if result is not None and result.returncode == 0:
+            m = re.search(r"Volume:\s*([0-9.]+)", result.stdout)
+            if m:
+                return {"ok": True, "volume": round(float(m.group(1)) * 100),
+                        "muted": "MUTED" in result.stdout, "tool": "wpctl"}, 200
+    if shutil.which("pactl"):
+        result = run_gui(["pactl", "get-sink-volume", "@DEFAULT_SINK@"])
+        if result is not None and result.returncode == 0:
+            m = re.search(r"(\d+)%", result.stdout)
+            if m:
+                mute = run_gui(["pactl", "get-sink-mute", "@DEFAULT_SINK@"])
+                muted = bool(mute and "yes" in mute.stdout)
+                return {"ok": True, "volume": int(m.group(1)),
+                        "muted": muted, "tool": "pactl"}, 200
+    return unavailable("wpctl / pactl"), 501
+
+
+def volume_set(percent):
+    try:
+        percent = max(0, min(100, int(percent)))
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "percent は 0〜100 の数字です。"}, 400
+    if shutil.which("wpctl"):
+        result = run_gui(["wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@",
+                          "%.2f" % (percent / 100.0)])
+        if result is not None and result.returncode == 0:
+            return {"ok": True, "volume": percent, "tool": "wpctl",
+                    "message": "音量を %d%% にしました。" % percent}, 200
+    if shutil.which("pactl"):
+        result = run_gui(["pactl", "set-sink-volume", "@DEFAULT_SINK@",
+                          "%d%%" % percent])
+        if result is not None and result.returncode == 0:
+            return {"ok": True, "volume": percent, "tool": "pactl",
+                    "message": "音量を %d%% にしました。" % percent}, 200
+    return unavailable("wpctl / pactl"), 501
+
+
+# ---------- 電源（ロック / サスペンドのみ） ----------
+def power_action(action):
+    if action == "lock":
+        candidates = [["loginctl", "lock-session"],
+                      ["gnome-screensaver-command", "-l"],
+                      ["xdg-screensaver", "lock"]]
+        for cmd in candidates:
+            if shutil.which(cmd[0]):
+                result = run_gui(cmd)
+                if result is not None and result.returncode == 0:
+                    return {"ok": True, "message": "PCをロックしました。"}, 200
+        return unavailable("loginctl 等のロック手段"), 501
+    if action == "suspend":
+        if not shutil.which("systemctl"):
+            return unavailable("systemctl"), 501
+        result = run_gui(["systemctl", "suspend"], timeout=10)
+        if result is not None and result.returncode == 0:
+            return {"ok": True, "message": "PCをサスペンドしました。"}, 200
+        return {"ok": False, "unavailable": True,
+                "error": "サスペンドできませんでした。"}, 501
+    return {"ok": False, "error": "action は lock / suspend のどちらかです。"}, 400
+
+
+# ---------- アプリ一覧 / 起動 ----------
+APP_DIRS = [os.path.join(HOME, ".local", "share", "applications"),
+            "/usr/local/share/applications",
+            "/usr/share/applications"]
+
+
+def parse_desktop_file(path):
+    name = None
+    name_ja = None
+    type_ = None
+    nodisplay = False
+    hidden = False
+    has_exec = False
+    in_entry = False
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("["):
+                    in_entry = (line == "[Desktop Entry]")
+                    continue
+                if not in_entry or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip()
+                value = value.strip()
+                if key == "Name":
+                    name = value
+                elif key == "Name[ja]":
+                    name_ja = value
+                elif key == "Type":
+                    type_ = value
+                elif key == "NoDisplay":
+                    nodisplay = value.lower() == "true"
+                elif key == "Hidden":
+                    hidden = value.lower() == "true"
+                elif key == "Exec":
+                    has_exec = bool(value)
+    except OSError:
+        return None
+    if type_ != "Application" or nodisplay or hidden or not has_exec:
+        return None
+    display = name_ja or name
+    if not display:
+        return None
+    return display
+
+
+def list_apps():
+    apps = {}
+    for base in APP_DIRS:
+        if not os.path.isdir(base):
+            continue
+        for root, _dirs, files in os.walk(base):
+            for filename in files:
+                if not filename.endswith(".desktop"):
+                    continue
+                full = os.path.join(root, filename)
+                rel = os.path.relpath(full, base)
+                app_id = rel[:-len(".desktop")].replace(os.sep, "-")
+                if app_id in apps:
+                    continue
+                display = parse_desktop_file(full)
+                if display:
+                    apps[app_id] = {"id": app_id, "name": display, "path": full}
+    result = sorted(apps.values(), key=lambda a: a["name"].lower())
+    return result[:300]
+
+
+def launch_app(app_id):
+    if not app_id or not re.fullmatch(r"[A-Za-z0-9._-]+", app_id):
+        return {"ok": False, "error": "アプリIDが不正です。"}, 400
+    match = None
+    for app in list_apps():
+        if app["id"] == app_id:
+            match = app
+            break
+    if match is None:
+        return {"ok": False, "error": "そのアプリが見つかりません。"}, 404
+    cmd = None
+    if shutil.which("gtk-launch"):
+        cmd = ["gtk-launch", app_id]
+    elif shutil.which("gio"):
+        cmd = ["gio", "launch", match["path"]]
+    if cmd is None:
+        return unavailable("gtk-launch / gio"), 501
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, env=gui_env(),
+                         start_new_session=True)
+    except OSError:
+        return {"ok": False, "unavailable": True,
+                "error": "アプリを起動できませんでした。"}, 501
+    return {"ok": True, "message": "%s を起動しました。" % match["name"]}, 200
+
+
+# ---------- コマンド実行 ----------
+def exec_command(command):
+    command = str(command or "").strip()
+    if not command:
+        return {"ok": False, "error": "コマンドが空です。"}, 400
+    if len(command) > 2000:
+        return {"ok": False, "error": "コマンドが長すぎます。"}, 400
+    shell = os.environ.get("SHELL") or "/bin/bash"
+    if not os.path.exists(shell):
+        shell = "/bin/sh"
+    try:
+        result = subprocess.run(command, shell=True, executable=shell,
+                                capture_output=True, timeout=15,
+                                cwd=HOME, env=gui_env())
+        stdout = result.stdout.decode("utf-8", "replace")
+        stderr = result.stderr.decode("utf-8", "replace")
+        truncated = len(stdout) > 20000 or len(stderr) > 20000
+        return {"ok": True, "exit_code": result.returncode,
+                "stdout": stdout[:20000], "stderr": stderr[:20000],
+                "truncated": truncated}, 200
+    except subprocess.TimeoutExpired as e:
+        stdout = (e.stdout or b"").decode("utf-8", "replace") \
+            if isinstance(e.stdout, bytes) else (e.stdout or "")
+        stderr = (e.stderr or b"").decode("utf-8", "replace") \
+            if isinstance(e.stderr, bytes) else (e.stderr or "")
+        return {"ok": False, "error": "15秒でタイムアウトしました。",
+                "stdout": stdout[:20000], "stderr": stderr[:20000]}, 408
+    except OSError as e:
+        return {"ok": False, "error": "実行できませんでした: %s" % e}, 500
+
+
+# ---------- スクリーンショット ----------
+_shot_lock = threading.Lock()
+_shot_cache = {"time": 0.0, "data": None, "size": (0, 0)}
+
+
+def png_size(data):
+    if data and len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n":
+        return (int.from_bytes(data[16:20], "big"),
+                int.from_bytes(data[20:24], "big"))
+    return (0, 0)
+
+
+def portal_screenshot_gi(path):
+    """xdg-desktop-portal Screenshot を PyGObject 経由で使う。"""
+    try:
+        import gi
+        gi.require_version("Gio", "2.0")
+        gi.require_version("GLib", "2.0")
+        from gi.repository import Gio, GLib
+    except Exception:
+        return None
+    os.environ.update(gui_env())
+    result = {}
+
+    def on_response(_conn, _sender, _path, _iface, _signal, params):
+        code, results = params.unpack()
+        result["code"] = code
+        result["uri"] = results.get("uri", "")
+        loop.quit()
+
+    try:
+        conn = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        loop = GLib.MainLoop()
+        sub_id = conn.signal_subscribe(
+            "org.freedesktop.portal.Desktop",
+            "org.freedesktop.portal.Request", "Response",
+            None, None, Gio.DBusSignalFlags.NONE, on_response)
+        conn.call_sync(
+            "org.freedesktop.portal.Desktop",
+            "/org/freedesktop/portal/desktop",
+            "org.freedesktop.portal.Screenshot", "Screenshot",
+            GLib.Variant("(sa{sv})",
+                         ("", {"interactive": GLib.Variant("b", False)})),
+            GLib.VariantType("(o)"), Gio.DBusCallFlags.NONE, 10000, None)
+        GLib.timeout_add(10000, loop.quit)
+        loop.run()
+        conn.signal_unsubscribe(sub_id)
+    except Exception:
+        return None
+    uri = result.get("uri", "")
+    if result.get("code") != 0 or not uri.startswith("file://"):
+        return None
+    src = urllib.parse.unquote(urllib.parse.urlparse(uri).path)
+    try:
+        shutil.copyfile(src, path)
+        return path
+    except OSError:
+        return None
+
+
+def portal_screenshot_gdbus(path):
+    """gi が無い環境向け: gdbus monitor で Response を拾う。"""
+    if not shutil.which("gdbus"):
+        return None
+    env = gui_env()
+    try:
+        monitor = subprocess.Popen(
+            ["gdbus", "monitor", "--session",
+             "--dest", "org.freedesktop.portal.Desktop"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, env=env)
+    except OSError:
+        return None
+    uri = None
+    try:
+        time.sleep(0.3)
+        call = subprocess.run(
+            ["gdbus", "call", "--session",
+             "--dest", "org.freedesktop.portal.Desktop",
+             "--object-path", "/org/freedesktop/portal/desktop",
+             "--method", "org.freedesktop.portal.Screenshot.Screenshot",
+             "", "{'interactive': <false>}"],
+            capture_output=True, text=True, timeout=10, env=env)
+        if call.returncode != 0:
+            return None
+        deadline = time.time() + 10
+        while time.time() < deadline:
+            line = monitor.stdout.readline()
+            if not line:
+                break
+            m = re.search(r"'uri': <'(file://[^']+)'>", line)
+            if m and "Response" in line:
+                uri = m.group(1)
+                break
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    finally:
+        try:
+            monitor.terminate()
+        except OSError:
+            pass
+    if not uri:
+        return None
+    src = urllib.parse.unquote(urllib.parse.urlparse(uri).path)
+    try:
+        shutil.copyfile(src, path)
+        return path
+    except OSError:
+        return None
+
+
+def take_screenshot():
+    """(PNG bytes, (w,h), reason) を返す。最短200ms間隔でキャッシュ。"""
+    with _shot_lock:
+        now = time.time()
+        if _shot_cache["data"] and now - _shot_cache["time"] < 0.2:
+            return _shot_cache["data"], _shot_cache["size"], None
+        ensure_dirs()
+        path = os.path.join(CONFIG_DIR, "screenshot.png")
+        candidates = [["gnome-screenshot", "-f", path],
+                      ["grim", path],
+                      ["spectacle", "-b", "-n", "-o", path],
+                      ["scrot", path],
+                      ["import", "-window", "root", path]]
+        tried = []
+        # Wayland/GNOME では portal が本命なので先に試す。
+        # gi がある環境で失敗したら gdbus でも同じ結果になるので試さない
+        # （二重に待つと応答が遅くなるため）。
+        try:
+            import gi  # noqa: F401
+            portal_funcs = (("portal(gi)", portal_screenshot_gi),)
+        except Exception:
+            portal_funcs = (("portal(gdbus)", portal_screenshot_gdbus),)
+        for name, func in portal_funcs:
+            tried.append(name)
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            if func(path) and os.path.isfile(path) and os.path.getsize(path) > 0:
+                with open(path, "rb") as f:
+                    data = f.read()
+                _shot_cache.update(time=time.time(), data=data, size=png_size(data))
+                return data, _shot_cache["size"], None
+        for cmd in candidates:
+            if not shutil.which(cmd[0]):
+                continue
+            tried.append(cmd[0])
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            result = run_gui(cmd, timeout=10)
+            if result is not None and result.returncode == 0 \
+                    and os.path.isfile(path) and os.path.getsize(path) > 0:
+                with open(path, "rb") as f:
+                    data = f.read()
+                _shot_cache.update(time=time.time(), data=data, size=png_size(data))
+                return data, _shot_cache["size"], None
+        reason = "スクリーンショットを撮れませんでした（試した手段: %s）。" \
+            "Waylandではportalの許可や対応状況で失敗することがあります。" \
+            % " / ".join(tried)
+        return None, (0, 0), reason
+
+
+# ---------- 入力（uinput 仮想マウス/キーボード） ----------
+import ctypes
+import struct as _struct
+
+EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
+SYN_REPORT = 0
+REL_WHEEL = 8
+ABS_X, ABS_Y = 0, 1
+ABS_MAX = 32767
+BTN_LEFT, BTN_RIGHT, BTN_MIDDLE = 0x110, 0x111, 0x112
+BUTTONS = {"left": BTN_LEFT, "right": BTN_RIGHT, "middle": BTN_MIDDLE}
+UI_SET_EVBIT = 0x40045564
+UI_SET_KEYBIT = 0x40045565
+UI_SET_RELBIT = 0x40045566
+UI_SET_ABSBIT = 0x40045567
+UI_DEV_CREATE = 0x5501
+UI_DEV_DESTROY = 0x5502
+UI_DEV_SETUP = 0x405C5503
+UI_ABS_SETUP = 0x40205504
+
+KEY_CODES = {
+    "esc": 1, "escape": 1, "backspace": 14, "tab": 15, "enter": 28,
+    "return": 28, "ctrl": 29, "control": 29, "shift": 42, "alt": 56,
+    "space": 57, "home": 102, "up": 103, "left": 105, "right": 106,
+    "end": 107, "down": 108, "delete": 111, "del": 111, "super": 125,
+    "meta": 125, "win": 125, "pageup": 104, "pagedown": 109,
+    "f1": 59, "f2": 60, "f3": 61, "f4": 62, "f5": 63, "f6": 64,
+    "f7": 65, "f8": 66, "f9": 67, "f10": 68, "f11": 87, "f12": 88,
+}
+# ASCII印字可能文字 -> (キーコード, Shift要否)
+ASCII_KEYS = {}
+for _i, _c in enumerate("1234567890"):
+    ASCII_KEYS[_c] = (2 + _i, False)
+for _c, _s in zip("!@#$%^&*()", "1234567890"):
+    ASCII_KEYS[_c] = ASCII_KEYS[_s][0], True
+for _row, _start in (("qwertyuiop", 16), ("asdfghjkl", 30), ("zxcvbnm", 44)):
+    for _i, _c in enumerate(_row):
+        ASCII_KEYS[_c] = (_start + _i, False)
+        ASCII_KEYS[_c.upper()] = (_start + _i, True)
+for _c, _code, _shift in (
+        ("-", 12, False), ("_", 12, True), ("=", 13, False), ("+", 13, True),
+        ("[", 26, False), ("{", 26, True), ("]", 27, False), ("}", 27, True),
+        (";", 39, False), (":", 39, True), ("'", 40, False), ('"', 40, True),
+        ("`", 41, False), ("~", 41, True), ("\\", 43, False), ("|", 43, True),
+        (",", 51, False), ("<", 51, True), (".", 52, False), (">", 52, True),
+        ("/", 53, False), ("?", 53, True), (" ", 57, False),
+        ("\n", 28, False), ("\t", 15, False)):
+    ASCII_KEYS[_c] = (_code, _shift)
+for _c in "abcdefghijklmnopqrstuvwxyz":
+    KEY_CODES[_c] = ASCII_KEYS[_c][0]
+for _c in "0123456789":
+    KEY_CODES[_c] = ASCII_KEYS[_c][0]
+
+_uinput = {"fd": None, "error": None}
+_uinput_lock = threading.Lock()
+
+
+def _ioctl(fd, request, arg=0):
+    libc = ctypes.CDLL(None, use_errno=True)
+    if isinstance(arg, (bytes, bytearray)):
+        buf = ctypes.create_string_buffer(bytes(arg), len(arg))
+        result = libc.ioctl(fd, request, buf)
+    else:
+        result = libc.ioctl(fd, request, ctypes.c_ulong(arg))
+    if result < 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
+    return result
+
+
+def _uinput_device():
+    """uinput仮想デバイスを遅延生成して fd を返す。失敗時は (None, 理由)。"""
+    with _uinput_lock:
+        if _uinput["fd"] is not None:
+            return _uinput["fd"], None
+        try:
+            fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        except OSError as e:
+            return None, "/dev/uinput を開けませんでした: %s" % e
+        try:
+            for ev in (EV_KEY, EV_REL, EV_ABS):
+                _ioctl(fd, UI_SET_EVBIT, ev)
+            key_codes = set(KEY_CODES.values()) | set(BUTTONS.values()) \
+                | {code for code, _ in ASCII_KEYS.values()}
+            for code in sorted(key_codes):
+                _ioctl(fd, UI_SET_KEYBIT, code)
+            _ioctl(fd, UI_SET_RELBIT, REL_WHEEL)
+            for axis in (ABS_X, ABS_Y):
+                _ioctl(fd, UI_SET_ABSBIT, axis)
+            # ABS範囲 0-32767
+            for axis in (ABS_X, ABS_Y):
+                abs_setup = _struct.pack("HHi", axis, 0, 0) \
+                    + _struct.pack("iiiiii", 0, 0, ABS_MAX, 0, 0, 0)
+                # struct uinput_abs_setup は32バイト
+                abs_setup = abs_setup[:32].ljust(32, b"\0")
+                try:
+                    _ioctl(fd, UI_ABS_SETUP, abs_setup)
+                except OSError:
+                    pass
+            # struct uinput_setup: input_id(8) + name(80) + ff_effects_max(4)
+            setup = _struct.pack("HHHH", 0x03, 0x4B55, 0x0001, 1)
+            setup += "Kurowa Connect Virtual Input".encode().ljust(80, b"\0")
+            setup += _struct.pack("I", 0)
+            try:
+                _ioctl(fd, UI_DEV_SETUP, setup)
+            except OSError:
+                # 古い方式: uinput_user_dev を書き込む
+                user_dev = "Kurowa Connect Virtual Input".encode().ljust(80, b"\0")
+                user_dev += _struct.pack("HHHHI", 0x03, 0x4B55, 0x0001, 1, 0)
+                absmax = [0] * 64
+                absmax[ABS_X] = ABS_MAX
+                absmax[ABS_Y] = ABS_MAX
+                user_dev += _struct.pack("64i", *absmax)
+                user_dev += _struct.pack("64i", *([0] * 64)) * 3
+                os.write(fd, user_dev)
+            _ioctl(fd, UI_DEV_CREATE)
+            time.sleep(0.2)  # デバイス認識待ち
+        except OSError as e:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            return None, "uinputデバイスを作れませんでした: %s" % e
+        _uinput["fd"] = fd
+        return fd, None
+
+
+def _emit(fd, ev_type, code, value):
+    event = _struct.pack("llHHi", 0, 0, ev_type, code, value)
+    os.write(fd, event)
+
+
+def _sync(fd):
+    _emit(fd, EV_SYN, SYN_REPORT, 0)
+
+
+def _key_tap(fd, code):
+    _emit(fd, EV_KEY, code, 1)
+    _sync(fd)
+    _emit(fd, EV_KEY, code, 0)
+    _sync(fd)
+
+
+def handle_input(body):
+    """入力アクションを検証してから実行。(obj, status) を返す。"""
+    action = str(body.get("type", ""))
+    if action not in ("move", "click", "down", "up", "scroll", "key", "text"):
+        return {"ok": False, "error": "type が不正です。"}, 400
+    x = y = None
+    if action in ("move", "click", "down", "up"):
+        try:
+            x = float(body.get("x"))
+            y = float(body.get("y"))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "x / y は 0.0〜1.0 の数字です。"}, 400
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+            return {"ok": False, "error": "x / y は 0.0〜1.0 の範囲です。"}, 400
+    button = str(body.get("button", "left"))
+    if action in ("click", "down", "up") and button not in BUTTONS:
+        return {"ok": False, "error": "button は left / right / middle です。"}, 400
+    dy = 0
+    if action == "scroll":
+        try:
+            dy = int(body.get("dy"))
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "dy は整数です。"}, 400
+        if dy == 0 or abs(dy) > 20:
+            return {"ok": False, "error": "dy は -20〜20 の0以外の整数です。"}, 400
+    key_codes = []
+    if action == "key":
+        key = str(body.get("key", "")).strip().lower()
+        if not key:
+            return {"ok": False, "error": "key が空です。"}, 400
+        for part in key.split("+"):
+            part = part.strip()
+            if part not in KEY_CODES:
+                return {"ok": False, "error": "知らないキーです: %s" % part}, 400
+            key_codes.append(KEY_CODES[part])
+    text = ""
+    if action == "text":
+        text = str(body.get("text", ""))
+        if not text:
+            return {"ok": False, "error": "text が空です。"}, 400
+        if len(text) > 500:
+            return {"ok": False, "error": "text が長すぎます（500文字まで）。"}, 400
+        for ch in text:
+            if ch not in ASCII_KEYS:
+                return {"ok": False,
+                        "error": "打てない文字が入っています（ASCIIのみ対応、日本語は不可）: %r" % ch}, 400
+
+    fd, reason = _uinput_device()
+    if fd is None:
+        return {"ok": False, "unavailable": True, "error": reason}, 501
+    try:
+        with _uinput_lock:
+            if action in ("move", "click", "down", "up"):
+                _emit(fd, EV_ABS, ABS_X, int(x * ABS_MAX))
+                _emit(fd, EV_ABS, ABS_Y, int(y * ABS_MAX))
+                _sync(fd)
+            if action == "click":
+                _key_tap(fd, BUTTONS[button])
+            elif action == "down":
+                _emit(fd, EV_KEY, BUTTONS[button], 1)
+                _sync(fd)
+            elif action == "up":
+                _emit(fd, EV_KEY, BUTTONS[button], 0)
+                _sync(fd)
+            elif action == "scroll":
+                _emit(fd, EV_REL, REL_WHEEL, dy)
+                _sync(fd)
+            elif action == "key":
+                for code in key_codes:
+                    _emit(fd, EV_KEY, code, 1)
+                _sync(fd)
+                for code in reversed(key_codes):
+                    _emit(fd, EV_KEY, code, 0)
+                _sync(fd)
+            elif action == "text":
+                for ch in text:
+                    code, shift = ASCII_KEYS[ch]
+                    if shift:
+                        _emit(fd, EV_KEY, KEY_CODES["shift"], 1)
+                        _sync(fd)
+                    _key_tap(fd, code)
+                    if shift:
+                        _emit(fd, EV_KEY, KEY_CODES["shift"], 0)
+                        _sync(fd)
+    except OSError as e:
+        with _uinput_lock:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            _uinput["fd"] = None
+        return {"ok": False, "unavailable": True,
+                "error": "入力デバイスへの書き込みに失敗しました: %s" % e}, 501
+    return {"ok": True, "message": "入力を送りました。"}, 200
+
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "KurowaConnect/" + VERSION
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        sys.stderr.write("%s %s\n" % (self.address_string(), fmt % args))
+
+    def send_json(self, obj, status=200):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json_body(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0 or length > MAX_JSON_BODY:
+            return {}
+        raw = self.rfile.read(length)
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return {}
+
+    def authorized(self):
+        auth = self.headers.get("Authorization", "")
+        token = ""
+        if auth.lower().startswith("bearer "):
+            token = auth[7:].strip()
+        if not token:
+            token = self.headers.get("X-Kurowa-Token", "").strip()
+        return token_valid(token)
+
+    def require_auth(self):
+        if self.authorized():
+            return True
+        self.send_json({"ok": False, "error": "認証が必要です。ペアリングしてください。"}, 401)
+        return False
+
+    # ---------- GET ----------
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        if path == "/api/status":
+            if self.require_auth():
+                self.send_json({"ok": True, "status": status_info()})
+        elif path == "/api/files":
+            if self.require_auth():
+                self.handle_files()
+        elif path == "/api/download":
+            if self.require_auth():
+                self.handle_download(parsed)
+        elif path == "/api/clipboard":
+            if self.require_auth():
+                text, source = clipboard_get()
+                self.send_json({"ok": True, "text": text, "source": source})
+        elif path == "/api/volume":
+            if self.require_auth():
+                obj, status = volume_get()
+                self.send_json(obj, status)
+        elif path == "/api/apps":
+            if self.require_auth():
+                apps = [{"id": a["id"], "name": a["name"]} for a in list_apps()]
+                self.send_json({"ok": True, "apps": apps})
+        elif path == "/api/screenshot":
+            if self.require_auth():
+                data, (img_w, img_h), reason = take_screenshot()
+                if data is None:
+                    self.send_json({"ok": False, "unavailable": True,
+                                    "error": reason}, 501)
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "image/png")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("X-Image-Width", str(img_w))
+                    self.send_header("X-Image-Height", str(img_h))
+                    self.end_headers()
+                    self.wfile.write(data)
+        else:
+            self.send_json({"ok": False, "error": "not found"}, 404)
+
+    def handle_files(self):
+        ensure_dirs()
+        files = []
+        try:
+            for name in sorted(os.listdir(SHARE_DIR)):
+                full = os.path.join(SHARE_DIR, name)
+                if os.path.isfile(full) and not os.path.islink(full):
+                    st = os.stat(full)
+                    files.append({"name": name, "size": st.st_size,
+                                  "modified": int(st.st_mtime)})
+        except OSError:
+            pass
+        self.send_json({"ok": True, "files": files, "share_dir": SHARE_DIR})
+
+    def handle_download(self, parsed):
+        params = urllib.parse.parse_qs(parsed.query)
+        name = (params.get("name") or [""])[0]
+        # 共有フォルダの直下にある通常ファイルだけを許可する
+        if not name or name != os.path.basename(name) or name in (".", ".."):
+            self.send_json({"ok": False, "error": "ファイル名が不正です。"}, 400)
+            return
+        full = os.path.join(SHARE_DIR, name)
+        real_share = os.path.realpath(SHARE_DIR)
+        real_full = os.path.realpath(full)
+        if os.path.dirname(real_full) != real_share or not os.path.isfile(real_full):
+            self.send_json({"ok": False, "error": "ファイルが見つかりません。"}, 404)
+            return
+        size = os.path.getsize(real_full)
+        self.send_response(200)
+        self.send_header("Content-Type", "application/octet-stream")
+        self.send_header("Content-Length", str(size))
+        self.send_header("Content-Disposition",
+                         "attachment; filename*=UTF-8''" + urllib.parse.quote(name))
+        self.end_headers()
+        with open(real_full, "rb") as f:
+            shutil.copyfileobj(f, self.wfile, 64 * 1024)
+
+    # ---------- POST ----------
+    def do_POST(self):
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/api/pair":
+            self.handle_pair()
+        elif path == "/api/upload":
+            if self.require_auth():
+                self.handle_upload()
+            else:
+                self.drain_body()
+        elif path in ("/api/clipboard", "/api/notify", "/api/open-url",
+                      "/api/media", "/api/volume", "/api/power",
+                      "/api/apps/launch", "/api/exec", "/api/input"):
+            if not self.require_auth():
+                self.drain_body()
+                return
+            body = self.read_json_body()
+            if path == "/api/clipboard":
+                text = str(body.get("text", ""))
+                applied, tool = clipboard_set(text)
+                msg = "PCのクリップボードに入れました。" if applied else \
+                    "クリップボードツールが無いのでファイルに保存しました。"
+                self.send_json({"ok": True, "applied": applied, "tool": tool, "message": msg})
+            elif path == "/api/notify":
+                title = str(body.get("title", "クロワコネクト"))[:200]
+                text = str(body.get("body", ""))[:1000]
+                delivered = False
+                if shutil.which("notify-send"):
+                    result = run_quiet(["notify-send", title, text])
+                    delivered = result is not None and result.returncode == 0
+                self.send_json({"ok": True, "delivered": delivered,
+                                "message": "通知を表示しました。" if delivered
+                                else "notify-send が無いので通知は表示できませんでした。"})
+            elif path == "/api/media":
+                obj, status = media_action(str(body.get("action", "")))
+                self.send_json(obj, status)
+            elif path == "/api/volume":
+                obj, status = volume_set(body.get("percent"))
+                self.send_json(obj, status)
+            elif path == "/api/power":
+                obj, status = power_action(str(body.get("action", "")))
+                self.send_json(obj, status)
+            elif path == "/api/apps/launch":
+                obj, status = launch_app(str(body.get("id", "")))
+                self.send_json(obj, status)
+            elif path == "/api/exec":
+                obj, status = exec_command(body.get("command", ""))
+                self.send_json(obj, status)
+            elif path == "/api/input":
+                obj, status = handle_input(body)
+                self.send_json(obj, status)
+            else:
+                url = str(body.get("url", "")).strip()
+                scheme = urllib.parse.urlparse(url).scheme.lower()
+                if scheme not in ("http", "https"):
+                    self.send_json({"ok": False,
+                                    "error": "http / https のURLだけ開けます。"}, 400)
+                    return
+                opened = False
+                if shutil.which("xdg-open"):
+                    try:
+                        subprocess.Popen(["xdg-open", url],
+                                         stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL,
+                                         env=gui_env())
+                        opened = True
+                    except OSError:
+                        opened = False
+                self.send_json({"ok": True, "opened": opened,
+                                "message": "PCでURLを開きました。" if opened
+                                else "xdg-open が無いので開けませんでした。"})
+        else:
+            self.drain_body()
+            self.send_json({"ok": False, "error": "not found"}, 404)
+
+    def drain_body(self):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+            remaining = min(length, 16 * 1024 * 1024)
+            while remaining > 0:
+                chunk = self.rfile.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+            if length > 16 * 1024 * 1024:
+                self.close_connection = True
+        except (OSError, ValueError):
+            self.close_connection = True
+
+    def handle_pair(self):
+        body = self.read_json_body()
+        ip = self.client_address[0]
+        now = time.time()
+        with _lock:
+            failures = [t for t in _pair_failures.get(ip, []) if now - t < 300]
+            _pair_failures[ip] = failures
+        if len(failures) >= 5:
+            self.send_json({"ok": False,
+                            "error": "試行が多すぎます。5分待ってください。"}, 429)
+            return
+        code = str(body.get("code", "")).strip()
+        valid = current_pairing_code()
+        if not valid or not secrets.compare_digest(code, valid):
+            with _lock:
+                _pair_failures.setdefault(ip, []).append(now)
+            self.send_json({"ok": False,
+                            "error": "コードが違うか、期限切れです。PCで新しいコードを確認してください。"}, 401)
+            return
+        token = issue_token(str(body.get("device", "Android"))[:100])
+        new_pairing_code()  # 使ったコードはすぐ変える
+        self.send_json({"ok": True, "token": token,
+                        "hostname": socket.gethostname(), "version": VERSION})
+
+    def handle_upload(self):
+        ensure_dirs()
+        raw_name = self.headers.get("X-Filename", "")
+        filename = sanitize_filename(raw_name)
+        try:
+            length = int(self.headers.get("Content-Length") or -1)
+        except ValueError:
+            length = -1
+        if length < 0:
+            self.send_json({"ok": False, "error": "Content-Length が必要です。"}, 411)
+            return
+        dest = unique_path(RECEIVE_DIR, filename)
+        tmp = dest + ".part"
+        remaining = length
+        try:
+            with open(tmp, "wb") as f:
+                while remaining > 0:
+                    chunk = self.rfile.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        raise OSError("接続が途中で切れました")
+                    f.write(chunk)
+                    remaining -= len(chunk)
+            os.replace(tmp, dest)
+        except OSError as e:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            self.send_json({"ok": False, "error": "保存に失敗しました: %s" % e}, 500)
+            return
+        self.send_json({"ok": True, "name": os.path.basename(dest),
+                        "size": length, "saved_to": dest})
+
+
+def discovery_loop():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind(("", PORT))
+    except OSError as e:
+        sys.stderr.write("UDP探索ポートを開けませんでした: %s\n" % e)
+        return
+    while True:
+        try:
+            data, addr = sock.recvfrom(1024)
+        except OSError:
+            return
+        if data.strip() == b"KUROWA_CONNECT_DISCOVER":
+            reply = json.dumps({"app": "kurowa-connect",
+                                "name": socket.gethostname(),
+                                "port": PORT, "version": VERSION}).encode()
+            try:
+                sock.sendto(reply, addr)
+            except OSError:
+                pass
+
+
+def serve():
+    ensure_dirs()
+    code = new_pairing_code()
+    with open(PID_FILE, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+    threading.Thread(target=discovery_loop, daemon=True).start()
+    server = ThreadingHTTPServer(("", PORT), Handler)
+    print("クロワコネクト サーバー v%s" % VERSION)
+    print("ホスト名: %s / ポート: %d" % (socket.gethostname(), PORT))
+    print("ペアリングコード: %s （10分間有効。Androidアプリに入力してね）" % code)
+    print("受信フォルダ: %s" % RECEIVE_DIR)
+    print("共有フォルダ: %s" % SHARE_DIR)
+    sys.stdout.flush()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\n終了しました。")
+    finally:
+        try:
+            os.remove(PID_FILE)
+        except OSError:
+            pass
+
+
+def cmd_code():
+    ensure_dirs()
+    if not server_running():
+        print("サーバーが起動していません。")
+        print("起動するには: kurowa-connect-server")
+        print("自動起動を有効にするには: kurowa-connect-server enable")
+        return 1
+    code = current_pairing_code()
+    if not code:
+        code = new_pairing_code()
+        print("新しいペアリングコードを発行しました。")
+    print("ペアリングコード: %s （10分間有効）" % code)
+    return 0
+
+
+def cmd_status():
+    ensure_dirs()
+    pid = server_running()
+    print("クロワコネクト サーバー v%s" % VERSION)
+    print("状態: %s" % ("起動中 (PID %d, ポート %d)" % (pid, PORT) if pid else "停止中"))
+    print("ホスト名: %s" % socket.gethostname())
+    print("受信フォルダ: %s" % RECEIVE_DIR)
+    print("共有フォルダ: %s" % SHARE_DIR)
+    print("ペアリング済み端末: %d 台" % len(load_tokens()))
+    return 0
+
+
+def cmd_enable():
+    if shutil.which("systemctl"):
+        result = subprocess.run(
+            ["systemctl", "--user", "enable", "--now", "kurowa-connect.service"])
+        if result.returncode == 0:
+            print("自動起動を有効にして、サーバーを起動しました。")
+            print("ペアリングコードは: kurowa-connect-server code")
+            return 0
+        print("systemctl で有効化できませんでした。手動で実行してください:")
+    print("  systemctl --user enable --now kurowa-connect.service")
+    print("そのあと: kurowa-connect-server code")
+    return 1
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else "serve"
+    if cmd in ("serve", "start"):
+        serve()
+        return 0
+    if cmd == "code":
+        return cmd_code()
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "enable":
+        return cmd_enable()
+    if cmd in ("--version", "version"):
+        print("kurowa-connect-server %s" % VERSION)
+        return 0
+    print("使い方:")
+    print("  kurowa-connect-server          サーバーを起動する")
+    print("  kurowa-connect-server code     ペアリングコードを表示する")
+    print("  kurowa-connect-server status   状態を表示する")
+    print("  kurowa-connect-server enable   自動起動を有効にして起動する")
+    return 0 if cmd in ("--help", "-h", "help") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=クロワコネクト
+Comment=ペアリングコードを表示する
+Exec=sh -c "kurowa-connect-server code; echo; echo Enterキーで閉じます; read _"
+Terminal=true
+Categories=Network;Utility;

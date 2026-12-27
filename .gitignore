@@ -1,0 +1,7 @@
+build/
+*.apk
+*.deb
+*.idsig
+*.keystore
+*.pass
+__pycache__/
